@@ -3586,7 +3586,7 @@ async function buildActiveRulesFromStorage() {
   const privacyRules = [
     referrerAnonymization && { id: REFERRER_RULE_ID, priority: 1,
       action: { type: 'modifyHeaders', requestHeaders: [{ header: 'Referer', operation: 'remove' }] },
-      condition: { resourceTypes: GPC_DNT_RESOURCE_TYPES.filter(type => type !== 'main_frame'), domainType: 'thirdParty' } },
+      condition: { resourceTypes: GPC_DNT_RESOURCE_TYPES.filter(type => type !== 'main_frame'), domainType: 'thirdParty', excludedRequestDomains: REFERRER_EXEMPT_REQUEST_DOMAINS } },
     gpcSignal && { id: GPC_RULE_ID, priority: 1,
       action: { type: 'modifyHeaders', requestHeaders: [{ header: 'Sec-GPC', operation: 'set', value: '1' }] },
       condition: { resourceTypes: GPC_DNT_RESOURCE_TYPES } },
@@ -4352,10 +4352,18 @@ function _applySingleHeaderRule(...args) {
 }
 async function _applySingleHeaderRuleImpl(ruleId, enabled, header, value, resourceTypes, extraCondition) {
   const existing = await EXT.declarativeNetRequest.getDynamicRules();
-  const hasRule = existing.some(r => r.id === ruleId);
+  const current = existing.find(r => r.id === ruleId);
+  const hasRule = !!current;
+  const wantCondition = { resourceTypes, ...extraCondition };
+  // An installed rule whose condition is stale (e.g. built before an
+  // exemption list was added) must be replaced, not kept just because its id exists.
+  const stale = hasRule && (
+    JSON.stringify(current.condition.excludedRequestDomains || []) !==
+    JSON.stringify(wantCondition.excludedRequestDomains || []));
 
-  if (enabled && !hasRule) {
+  if (enabled && (!hasRule || stale)) {
     await EXT.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: hasRule ? [ruleId] : [],
       addRules: [{
         id: ruleId,
         priority: 1,
@@ -4363,7 +4371,7 @@ async function _applySingleHeaderRuleImpl(ruleId, enabled, header, value, resour
           type: 'modifyHeaders',
           requestHeaders: [value === null ? { header, operation: 'remove' } : { header, operation: 'set', value }],
         },
-        condition: { resourceTypes, ...extraCondition },
+        condition: wantCondition,
       }],
     });
   } else if (!enabled && hasRule) {
@@ -4376,12 +4384,20 @@ async function _applySingleHeaderRuleImpl(ruleId, enabled, header, value, resour
 // ── Privacy: Referrer anonymization ───────────────────────────────
 // Removes the cross-origin Referer header. Empty set values are rejected by Firefox.
 const REFERRER_RULE_ID = 400000;
+// CDNs that refuse cross-site requests without a Referer — stripping it
+// breaks the site outright instead of just hiding where the request came from.
+// fbcdn.net (2026-11-27, live-verified with a Chrome UA): a Facebook video
+// segment fetch without Referer gets a 302 with no Access-Control-Allow-Origin,
+// so every DASH init/segment fetch fails CORS and every Reel/video shows
+// "error playing this video". With Referer it gets a 200 plus ACAO.
+// cdninstagram.com runs on the same Meta CDN stack.
+const REFERRER_EXEMPT_REQUEST_DOMAINS = ['fbcdn.net', 'cdninstagram.com'];
 
 async function applyReferrerAnonymization(enabled) {
   await _applySingleHeaderRule(
     REFERRER_RULE_ID, enabled, 'Referer', null,
     ['sub_frame', 'script', 'xmlhttprequest', 'image', 'stylesheet', 'font', 'media', 'ping', 'other'],
-    { domainType: 'thirdParty' }
+    { domainType: 'thirdParty', excludedRequestDomains: REFERRER_EXEMPT_REQUEST_DOMAINS }
   );
 }
 
