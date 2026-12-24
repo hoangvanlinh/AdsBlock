@@ -43,7 +43,7 @@
 - **Per-Site Controls** — Pause blocking on specific sites, manage allowlists
 - **Custom Rules** — Add your own domain/keyword/CSS/regex blocking rules
 - **Dashboard** — Glassmorphism dark UI with daily stats, charts, domain breakdown, and settings
-- **Zero Data Collection** — All data stays local in `chrome.storage.local`
+- **Zero Data Collection** — All data stays local (`storage.local`, `storage.session`, and a CacheStorage copy of downloaded rule sources)
 
 ## Install
 
@@ -99,14 +99,14 @@ npm ci --ignore-scripts
 ./build.sh all             # All three targets
 ```
 
-**Arguments** (same for all scripts):
+**Arguments** — `build.sh` takes `target` first; the per-target scripts (`build-chrome.sh`, `build-firefox.sh`, `build-edge.sh`) take the remaining arguments starting at position 1:
 
-| # | Name | Default | Description |
-|---|------|---------|-------------|
-| 1 | `target` | `chrome` | `chrome` \| `firefox` \| `edge` \| `all` *(orchestrator only)* |
-| 2 | `obfuscate` | `false` | Obfuscate JS with `javascript-obfuscator` |
-| 3 | `export_obfuscated_src` | `false` | Export obfuscated source tree to `src-obfuscated[-target]/` |
-| 4 | `debug` | `false` | Patch `DEBUG_LOCAL=true` in the rules loader (loads local file instead of remote) |
+| `build.sh` # | Per-target # | Name | Default | Description |
+|---|---|------|---------|-------------|
+| 1 | — | `target` | `chrome` | `chrome` \| `firefox` \| `edge` \| `all` |
+| 2 | 1 | `obfuscate` | `false` | Obfuscate JS with `javascript-obfuscator` |
+| 3 | 2 | `export_obfuscated_src` | `false` | Export obfuscated source tree to `src-obfuscated[-target]/` |
+| 4 | 3 | `debug` | `false` | Patch `DEBUG_LOCAL=true` in `shared/config.js`: the background DNR rules and the content rule loader both read the bundled `rule/site-rules.txt` instead of cache/remote |
 
 ```bash
 # Examples
@@ -133,7 +133,7 @@ Set `FIREFOX_BINARY` if Firefox is not on the default path. Browser tests use te
 
 - `shared/abp-converter.js`: ABP/uBO conversion with injected I/O and validators.
 - `shared/rule-parser.js`: one native-format parser for background and content fallback.
-- `shared/rule-fetcher.js`: at most 4 concurrent downloads, a 15-second timeout, and a 12 MiB limit per decoded response. Last successful nonempty sources are retained in a bounded CacheStorage cache (64 MiB / 80 entries); disabled sources are not merged. An unavailable cache does not discard fresh downloads.
+- `shared/rule-fetcher.js`: at most 4 concurrent downloads, a 15-second timeout, and a 32 MiB limit per decoded response. Last successful nonempty sources are retained in a bounded CacheStorage cache (64 MiB / 80 entries); disabled sources are not merged. An unavailable cache does not discard fresh downloads.
 - `shared/settings-controller.js`: serialized protection/blocking/privacy changes, strict storage errors, and rollback when application fails.
 - `shared/settings-ui.js`: pending controls and visible failure feedback, shared by popup/dashboard.
 
@@ -155,10 +155,22 @@ gitAdblock/
 ├── build.sh                    # Build orchestrator (chrome | firefox | edge | all)
 ├── build-chrome.sh / build-firefox.sh / build-edge.sh   # Per-target build scripts
 ├── _build-lib.sh                # Shared build steps (sourced by the scripts above)
+├── _locales/                    # Translated UI strings (one folder per language)
 ├── shared/
 │   ├── background.js           # Service worker — DNR rules, stats, malware lists, alarms
-│   ├── config.js                # Shared constants (single source of truth)
+│   ├── config.js                # Shared constants (single source of truth), incl. RULES_REMOTE_URL rule sources
 │   ├── browser-compat.js        # Shared chrome./browser. namespace alias (self.EXT)
+│   ├── abp-converter.js         # Runtime ABP/uBO filter-list → native rule conversion
+│   ├── rule-parser.js           # Native site-rules text parser (background + content fallback)
+│   ├── rule-fetcher.js          # Bounded rule-source downloads + last-good CacheStorage copy
+│   ├── settings-controller.js   # Serialized protection/blocking/privacy setting changes
+│   ├── settings-ui.js           # Shared popup/dashboard setting controls
+│   ├── session-storage.js       # Background storage.session wrapper (falls back to local)
+│   ├── local-storage.js         # Background storage.local wrapper
+│   ├── focus-mode.js            # Focus Mode: Pomodoro state machine, stats, per-site time limits
+│   ├── i18n.js                  # data-i18n substitution + manual language override
+│   ├── utils.js                 # General helpers shared by every context
+│   ├── diag-logger.js           # Diagnostic logger (active only in debug builds)
 │   └── scriptlet-alias-map.js   # uBO scriptlet-name → local-scriptlet alias table
 ├── content/
 │   ├── content.js               # Content script — cosmetic engine, injects scriptlets into MAIN world
@@ -168,7 +180,8 @@ gitAdblock/
 │   ├── fastpath-storage.js      # Cross-browser storage.session/local fast-path cache adapter
 │   ├── element-picker.js        # "Pick element to hide" UI
 │   ├── global-scanner.js        # "Scan page for scripts/variables" UI
-│   └── rule-editor.js           # Hand-written custom-rules editor bridge
+│   ├── rule-editor.js           # Hand-written custom-rules editor bridge
+│   └── focus-block-overlay.js   # Focus Mode overlay drawn over distracting/time-limited sites
 ├── rule/
 │   └── site-rules.txt           # Local fallback for the remote rule map
 ├── popup/                       # Browser action popup (popup.html/js/css)
@@ -176,7 +189,7 @@ gitAdblock/
 ├── blocked/                     # Interstitial page shown for blocked navigations
 ├── icons/                       # Extension icons (16/48/128, on/off states)
 ├── web_accessible_resources/    # Redirect-resource stub files (noop.js, 1x1.gif, ...)
-├── test/                        # Node test suites (run directly: node test/test-*.js)
+├── test/                        # Node test suites (node test/test-*.js); browser smoke tests in test/browser/
 └── tools/                       # Build tooling + console-paste diagnostic scripts
 ```
 
@@ -188,7 +201,7 @@ Uses Chrome's `declarativeNetRequest` API to block ad/tracker/malware requests a
 
 ### Cosmetic Filtering
 
-Injects CSS through `scripting.insertCSS` and runs `content.js` at `document_start` to hide ad elements in the DOM. All selectors are scoped to `html.adblock-on` so toggling protection is instant without a page reload. A `MutationObserver` watches for dynamically injected ad elements (SPA pages, infinite scroll).
+Injects cosmetic CSS from the background through `scripting.insertCSS` (a privileged user stylesheet that wins over page CSS) and runs `content.js` at `document_start` to hide ad elements in the DOM. Turning protection off calls `scripting.removeCSS`, so toggling is instant without a page reload and no marker class is added to the page. A `MutationObserver` watches for dynamically injected ad elements (SPA pages, infinite scroll).
 
 The manifest injects `scriptlets.js` into the **MAIN world** — the same JavaScript context as page scripts — so scriptlets can proxy native browser APIs (`window.open`, `EventTarget.prototype.addEventListener`, `Location.prototype.href`, etc.) before any ad script runs.
 
@@ -210,7 +223,7 @@ Ad network coverage also includes major mobile ad SDKs: Xiaomi, Samsung, Apple i
 
 The generic site blocker loads labels, selectors, and link patterns from the remote rule URL first, with `rule/site-rules.txt` as a local fallback through a shared loader. The shared content engine reads global defaults from that file for cosmetic selectors, ad script hosts, and classifier patterns. You can tune blocker heuristics by editing that file or updating the remote rule source.
 
-Remote community malware blocklists (URLhaus, Phishing Army) are filtered using the **exact domain** from each entry — subdomains like `sub.example.com` are blocked precisely without over-blocking the root `example.com` or sibling domains.
+Remote community malware blocklists (URLhaus, Phishing Army) are regular rule sources in `RULES_REMOTE_URL` (`format: 'hosts'`), fetched and toggled like any other source. Domain entries are blocked by **exact domain** — subdomains like `sub.example.com` are blocked precisely without over-blocking the root `example.com` or sibling domains. URLhaus entries on shared hosts (e.g. `drive.google.com/...`) are kept as **path-scoped** block rules, so only the listed URLs are blocked, not the whole host.
 
 
 
@@ -224,14 +237,14 @@ Blocks configurable distraction domains (social media, etc.) with a countdown ti
 |---|---|:---:|:---:|
 | `storage` | Save settings, stats, and rules locally | ✅ | ✅ |
 | `declarativeNetRequest` | Block network requests (ads, trackers, malware) | ✅ | ✅ |
-| `alarms` | Periodic malware list updates | ✅ | ✅ |
+| `alarms` | Periodic revalidation of all rule sources (incl. malware lists) and Focus Mode timers | ✅ | ✅ |
 | `scripting` | Inject cosmetic-hide CSS/JS | ✅ | ✅ |
 | `contextMenus` | Right-click "Pick element to hide" | ✅ | ✅ |
 | `webRequest`, `webRequestBlocking` | Firefox's `declarativeNetRequest` dynamic-rule cap is a flat 5,000 rules shared across *all* rule types, versus Chrome's split 30,000 "safe" (block/allow) + 5,000 "unsafe" (redirect/modifyHeaders) pools — far too low for this extension's full rule set. `webRequestBlocking` is used as an uncapped fallback engine for the rules that would otherwise overflow that budget | ❌ | ✅ |
 | `webRequestFilterResponse` | Firefox-only `filterResponseData` stream filter — strips server-rendered ad markup from the raw HTML response before it's parsed/painted (some sites' ads are server-rendered, so CSS-only hiding can't win that race) | ❌ | ✅ |
-| `http://*/*`, `https://*/*` | Content script injection on all pages | ✅ | ✅ |
+| `<all_urls>` (host permission) | Content script injection, cosmetic CSS, and network rules on all pages | ✅ | ✅ |
 
-Firefox's manifest (`manifest.firefox.json`) declares three extra permissions that Chrome's does not, because Firefox's `declarativeNetRequest` dynamic-rule quota is much lower than Chrome's — see `manifest.json` vs `manifest.firefox.json` for the exact diff.
+Firefox's manifest (`manifest.firefox.json`) declares three extra permissions that Chrome's does not: `webRequest` and `webRequestBlocking` because Firefox's `declarativeNetRequest` dynamic-rule quota is much lower than Chrome's, and `webRequestFilterResponse` for the HTML stream filter — see `manifest.json` vs `manifest.firefox.json` for the exact diff.
 
 ## Contributing
 

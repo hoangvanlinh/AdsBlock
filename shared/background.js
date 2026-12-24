@@ -1470,16 +1470,39 @@ async function _saveMatcherCacheToLocal(storageKey, cacheKey, serializedObj) {
   await _writeLocalIfWithinQuota({ [storageKey]: { key: cacheKey, compressed } }, 'local matcher cache (' + storageKey + ')', 'skip');
 }
 
+// In-memory copy of the decompressed rules cache (2026-12-11 perf fix).
+// GET_SITE_CONFIG runs once per FRAME and used to re-read the ~2MB
+// compressed blob from storage.local, decompress it (~5MB) and re-hash it on
+// every single call — measured ~29ms of service-worker CPU per frame at the
+// default-sources scale, even with _parsedRules already warm in memory.
+// Invalidation: this SW's own writes (setCachedRuleText, the cache-bust
+// sites, the TTL bump) update/clear it synchronously; writes from other
+// contexts (dashboard, content-side loader fallback) clear it through the
+// storage.onChanged listener below. _ruleTextMemoGen stops a read that was
+// already in flight when an invalidation happened from repopulating the memo
+// with the pre-invalidation value.
+let _ruleTextMemo = null; // { text, time }
+let _ruleTextMemoGen = 0;
+function _invalidateRuleTextMemo() { _ruleTextMemo = null; _ruleTextMemoGen++; }
+EXT.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes[RULES_CACHE_TEXT_KEY]) { _invalidateRuleTextMemo(); return; }
+  if (changes[RULES_CACHE_TIME_KEY] && _ruleTextMemo) {
+    _ruleTextMemo = { text: _ruleTextMemo.text, time: Number(changes[RULES_CACHE_TIME_KEY].newValue || 0) };
+  }
+});
+
 async function getCachedRuleText() {
+  if (_ruleTextMemo) return { text: _ruleTextMemo.text, time: _ruleTextMemo.time };
+  const gen = _ruleTextMemoGen;
   try {
     const cached = await LocalStorage.get([RULES_CACHE_TEXT_KEY, RULES_CACHE_TIME_KEY]);
     if (!cached[RULES_CACHE_TEXT_KEY]) return null;
     const text = await _decompressFromStorage(cached[RULES_CACHE_TEXT_KEY]);
     if (!text) return null;
-    return {
-      text,
-      time: Number(cached[RULES_CACHE_TIME_KEY] || 0),
-    };
+    const time = Number(cached[RULES_CACHE_TIME_KEY] || 0);
+    if (gen === _ruleTextMemoGen) _ruleTextMemo = { text, time };
+    return { text, time };
   } catch {
     return null;
   }
@@ -1488,10 +1511,13 @@ async function getCachedRuleText() {
 async function setCachedRuleText(text) {
   if (!text) return;
   const stored = await _compressForStorage(text);
-  await _writeLocalIfWithinQuota({
+  const time = Date.now();
+  const wrote = await _writeLocalIfWithinQuota({
     [RULES_CACHE_TEXT_KEY]: stored,
-    [RULES_CACHE_TIME_KEY]: Date.now(),
+    [RULES_CACHE_TIME_KEY]: time,
   }, 'siteRulesCacheText', 'write');
+  _invalidateRuleTextMemo();
+  if (wrote) _ruleTextMemo = { text, time };
 }
 
 function isFreshRuleCache(entry) {
@@ -1658,6 +1684,7 @@ async function _autoEnableLangDefaultSources() {
     [RULES_CACHE_TEXT_KEY]: '',
     [RULES_CACHE_TIME_KEY]: 0,
   });
+  _invalidateRuleTextMemo();
   _ruleConfigPromise = null;
   _parsedRules = null;
 }
@@ -1923,10 +1950,22 @@ const DNR_RULES_HASH_KEY = 'dnrRulesAppliedHash';
 
 // djb2 — cheap content fingerprint, fallback when the server rotates ETags
 // (CDN) or omits them, so a 200 with identical content doesn't force a reload.
+// One-entry memo for large inputs (2026-12-11): GET_SITE_CONFIG hashes the
+// full merged rules text (~5MB, ~8ms) on every frame, and getCachedRuleText()
+// now hands back the same string each time, so a repeat is a cheap ===
+// (pointer-equal) check instead of a full re-hash. Small inputs skip the memo
+// so unrelated calls don't evict the big entry.
+const _HASH_MEMO_MIN_LENGTH = 65536;
+let _hashMemoInput = null;
+let _hashMemoOutput = null;
 function _hashText(s) {
+  const memoize = s.length >= _HASH_MEMO_MIN_LENGTH;
+  if (memoize && s === _hashMemoInput) return _hashMemoOutput;
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
-  return h.toString(36);
+  const out = h.toString(36);
+  if (memoize) { _hashMemoInput = s; _hashMemoOutput = out; }
+  return out;
 }
 
 // ── Rule-input fingerprint (Phase 1a perf fix) ───────────────────────
@@ -1999,6 +2038,7 @@ async function reloadRules() {
     [RULES_CACHE_TEXT_KEY]: '',
     [RULES_CACHE_TIME_KEY]: 0,
   });
+  _invalidateRuleTextMemo();
   // Not required for correctness — _tryFastSiteConfig's own textHash gating
   // already makes every entry here self-invalidating the moment the text
   // changes — but avoids orphaned per-host/global entries (computed under an
@@ -2119,7 +2159,9 @@ async function revalidateRemoteRules() {
     if (!changed) {
       // Nothing changed (all 304s / failures) — keep serving the cache and
       // push its expiry out.
-      await LocalStorage.set({ [RULES_CACHE_TIME_KEY]: Date.now() });
+      const bumpedTime = Date.now();
+      await LocalStorage.set({ [RULES_CACHE_TIME_KEY]: bumpedTime });
+      if (_ruleTextMemo) _ruleTextMemo = { text: _ruleTextMemo.text, time: bumpedTime };
       return false;
     }
     // At least one source's content actually changed — run the full

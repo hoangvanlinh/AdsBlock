@@ -3330,19 +3330,62 @@ function check(name, cond, detail = '') {
     roundTripped && roundTripped.text.length);
 
   console.log('\n== 25v. Compressed cache: backward compat + corruption safety ==');
-  storageData['siteRulesCacheText'] = 'a plain pre-existing string, written before 2026-08-24';
+  // Written through the storage API (not storageData directly) so onChanged
+  // fires, as every real write does — background.js keeps an in-memory copy of
+  // the decompressed rules text that onChanged invalidates (2026-12-11).
+  await chromeStub.storage.local.set({ siteRulesCacheText: 'a plain pre-existing string, written before 2026-08-24' });
   const legacyRead = await T.getCachedRuleText();
   check('a pre-existing PLAIN STRING value (written before this change) still reads back correctly',
     legacyRead && legacyRead.text === 'a plain pre-existing string, written before 2026-08-24',
     legacyRead);
-  storageData['siteRulesCacheText'] = { format: 'some-unknown-future-format', data: 'xyz' };
+  await chromeStub.storage.local.set({ siteRulesCacheText: { format: 'some-unknown-future-format', data: 'xyz' } });
   const unknownFormatRead = await T.getCachedRuleText();
   check('an unrecognized format is treated as a cache miss (null), not a throw',
     unknownFormatRead === null, unknownFormatRead);
-  storageData['siteRulesCacheText'] = { format: 'deflate-raw-b64', data: 'not-valid-base64-deflate-data!!!' };
+  await chromeStub.storage.local.set({ siteRulesCacheText: { format: 'deflate-raw-b64', data: 'not-valid-base64-deflate-data!!!' } });
   const corruptRead = await T.getCachedRuleText();
   check('corrupted compressed data is treated as a cache miss (null), not a throw',
     corruptRead === null, corruptRead);
+
+  console.log('\n== 25q2. getCachedRuleText() in-memory copy (2026-12-11 perf fix) ==');
+  {
+    const memoText = '[global]\ndirect_hide_selectors = .memo-test-a\n';
+    await T.setCachedRuleText(memoText);
+    const origGet = chromeStub.storage.local.get;
+    let cacheKeyReads = 0;
+    chromeStub.storage.local.get = async (keys) => {
+      const arr = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : [];
+      if (arr.includes('siteRulesCacheText')) cacheKeyReads++;
+      return origGet(keys);
+    };
+    try {
+      const r1 = await T.getCachedRuleText();
+      const r2 = await T.getCachedRuleText();
+      check('repeat reads return the cached text', r1 && r2 && r1.text === memoText && r2.text === memoText, r1);
+      check('repeat reads do not touch storage.local at all', cacheKeyReads === 0, cacheKeyReads);
+      check('the hash of the same text is stable across calls', T._hashText(r1.text) === T._hashText(r2.text));
+
+      // A write from another context (dashboard/content loader) arrives only
+      // through storage.onChanged — it must invalidate the in-memory copy.
+      const otherText = '[global]\ndirect_hide_selectors = .memo-test-b\n';
+      await chromeStub.storage.local.set({ siteRulesCacheText: otherText, siteRulesCacheTime: 123 });
+      const r3 = await T.getCachedRuleText();
+      check('an external write is picked up on the next read', r3 && r3.text === otherText && r3.time === 123, r3);
+
+      // Cache bust (dashboard source toggle writes '' + 0) -> cache miss.
+      await chromeStub.storage.local.set({ siteRulesCacheText: '', siteRulesCacheTime: 0 });
+      check('an external cache bust is a miss, not the stale text', (await T.getCachedRuleText()) === null);
+
+      // A time-only bump keeps the text but must report the new time
+      // (isFreshRuleCache depends on it).
+      await T.setCachedRuleText(memoText);
+      await chromeStub.storage.local.set({ siteRulesCacheTime: 456 });
+      const r4 = await T.getCachedRuleText();
+      check('a time-only write updates the reported time', r4 && r4.text === memoText && r4.time === 456, r4);
+    } finally {
+      chromeStub.storage.local.get = origGet;
+    }
+  }
 
   console.log('\n== 25r. EXPORT_CONVERTED_RULE_SOURCE — dashboard\'s per-URL "Export" button (2026-08-23) ==');
   const sendExport = (msg) => new Promise(res => messageListeners[0](msg, {}, res));

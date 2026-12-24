@@ -503,8 +503,9 @@ const T = sandbox.__test;
     storageData.blockMalware = true;
     // Seed a fake cached rule text with a network_block_rules entry via the
     // same storage key getParsedRules()/getCachedRuleText() reads.
-    storageData.siteRulesCacheText = nativeText;
-    storageData.siteRulesCacheTime = Date.now();
+    // Through the storage API so onChanged fires, as every real write does
+    // (background.js's in-memory rules-text copy is invalidated by it).
+    await chromeStub.storage.local.set({ siteRulesCacheText: nativeText, siteRulesCacheTime: Date.now() });
     T._resetBuiltRuleState();
     const { allRules } = await T.buildActiveRulesFromStorage();
     check('NETWORK_BLOCK_RULES (DNR array) is empty on this webRequestBlocking-capable stub',
@@ -560,8 +561,7 @@ const T = sandbox.__test;
     // Raw (uncompressed) string is fine here — same as section 6's own
     // seeding — _decompressFromStorage() passes a bare string through as-is.
     const hostPatternsPatched = nativeText.replace('[host_patterns]', '[host_patterns]\nhtmlfilter-target.example = site3');
-    storageData.siteRulesCacheText = hostPatternsPatched + '\n[site3]\ndirect_hide_selectors = .ad-banner\n';
-    storageData.siteRulesCacheTime = Date.now();
+    await chromeStub.storage.local.set({ siteRulesCacheText: hostPatternsPatched + '\n[site3]\ndirect_hide_selectors = .ad-banner\n', siteRulesCacheTime: Date.now() });
     // Must also drop the on-disk matcher cache section 6 already wrote for
     // the OLD rule text — otherwise _loadMatcherCacheFromLocal() could
     // still serve a stale cache HIT and buildNetworkBlockMatcher() (the
