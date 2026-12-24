@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.71
+
+- Facebook: fixed videos and Reels failing to play when referrer anonymization is on.
+- Facebook: fixed organic videos being removed by mistake, and updated ad detection for sponsored Reels and feed posts.
+- Faster page loads: filter rules are now kept in memory instead of being reloaded for every frame.
+- Faster filter updates: malware lists now download in parallel with the other lists.
+- Switched URLhaus to its much smaller list of domains that are still online, freeing up thousands of rule slots.
+- Fixed the popup's main and pause toggles on pages that can't be paused (new tab, localhost, IP addresses).
+
 ## 1.0.42
 
 - Internal: consolidated the `chrome.*`/`browser.*` namespace handling that background.js and the content-script fast-path cache each duplicated into one shared module.
